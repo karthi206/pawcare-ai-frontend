@@ -47,7 +47,9 @@ interface CaseMapProps {
 
 // Confirmed outbreaks get red, while unconfirmed possible clusters get amber
 function getClusterColor(cluster: Cluster): string {
-  const isConfirmed = cluster.cluster_type === "confirmed_outbreak" || (cluster.vet_confirmed_count ?? 0) > 0;
+  const isConfirmed =
+    cluster.cluster_type === "confirmed_outbreak" ||
+    (cluster.cluster_type === undefined && (cluster.vet_confirmed_count ?? 0) >= 2);
   return isConfirmed ? "#dc2626" : "#f59e0b"; // Red vs Amber
 }
 
@@ -96,7 +98,9 @@ export default function CaseMap({ cases, clusters }: CaseMapProps) {
           if (typeof cluster.center_lat !== "number" || typeof cluster.center_lon !== "number") {
             return null;
           }
-          const isConfirmed = cluster.cluster_type === "confirmed_outbreak" || (cluster.vet_confirmed_count ?? 0) > 0;
+          const isConfirmed =
+            cluster.cluster_type === "confirmed_outbreak" ||
+            (cluster.cluster_type === undefined && (cluster.vet_confirmed_count ?? 0) >= 2);
           return (
             <Circle
               key={idx}

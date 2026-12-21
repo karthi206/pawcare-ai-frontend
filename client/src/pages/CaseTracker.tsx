@@ -274,7 +274,9 @@ export default function CaseTracker() {
       {clusters.length > 0 && (
         <div className="space-y-2">
           {clusters.map((cluster, idx) => {
-            const isConfirmed = cluster.cluster_type === "confirmed_outbreak" || (cluster.vet_confirmed_count ?? 0) > 0;
+            const isConfirmed =
+              cluster.cluster_type === "confirmed_outbreak" ||
+              (cluster.cluster_type === undefined && (cluster.vet_confirmed_count ?? 0) >= 2);
             return (
               <div
                 key={idx}
@@ -291,7 +293,11 @@ export default function CaseTracker() {
                       </>
                     ) : (
                       <>
-                        <strong>Possible {cluster.disease} Cluster (Unverified)</strong> — {cluster.case_count} AI predictions near <ClusterLocationText cluster={cluster} />
+                        <strong>Possible {cluster.disease} Cluster{(cluster.vet_confirmed_count ?? 0) > 0 ? "" : " (Unverified)"}</strong> —{" "}
+                        {(cluster.vet_confirmed_count ?? 0) > 0
+                          ? `${cluster.case_count} cases (${cluster.vet_confirmed_count} vet-confirmed)`
+                          : `${cluster.case_count} AI predictions`}{" "}
+                        near <ClusterLocationText cluster={cluster} />
                       </>
                     )}
                   </p>
