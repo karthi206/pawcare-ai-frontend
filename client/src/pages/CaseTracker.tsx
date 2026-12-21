@@ -26,7 +26,7 @@ const DISEASE_OPTIONS = ["Dermatitis", "Fungal_infections", "Healthy", "Hypersen
 // Shape of a case as returned by Flask's /cases endpoint (matches models.py's to_dict())
 interface Case {
   id: number;
-  filename: string;
+  image_url: string;
   prediction: string;
   confidence: number;
   is_uncertain: boolean;
@@ -350,14 +350,14 @@ export default function CaseTracker() {
                     <TableCell className="font-medium py-4">RC-{String(c.id).padStart(3, "0")}</TableCell>
                     <TableCell>
                       <img
-                        src={c.filename.startsWith('http') ? c.filename : `${FLASK_API_URL}/uploads/${c.filename}`}
+                        src={`${FLASK_API_URL}${c.image_url || `/cases/${c.id}/image`}`}
                         alt={`Case ${c.id} photo`}
                         className="w-12 h-12 rounded-lg object-cover border border-border hover:opacity-80 transition-opacity cursor-pointer"
                         loading="lazy"
                         title="Click to view full-size photo"
                         onClick={() =>
                           setLightboxImage({
-                            src: c.filename.startsWith('http') ? c.filename : `${FLASK_API_URL}/uploads/${c.filename}`,
+                            src: `${FLASK_API_URL}${c.image_url || `/cases/${c.id}/image`}`,
                             caseId: c.id,
                           })
                         }
