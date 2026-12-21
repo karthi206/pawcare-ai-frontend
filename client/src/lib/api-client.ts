@@ -133,6 +133,15 @@ export async function apiFetch(path: string, options: ApiFetchOptions = {}): Pro
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const controller = new AbortController();
+      const externalSignal = fetchOptions.signal;
+      const onExternalAbort = () => controller.abort(externalSignal?.reason);
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          controller.abort(externalSignal.reason);
+        } else {
+          externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+        }
+      }
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
       try {
@@ -140,10 +149,8 @@ export async function apiFetch(path: string, options: ApiFetchOptions = {}): Pro
           ...fetchOptions,
           headers,
           credentials: "include",
-          signal: fetchOptions.signal || controller.signal,
+          signal: controller.signal,
         });
-
-        clearTimeout(timeoutId);
 
         // If server returned a transient gateway error and we have retries left
         if (attempt < maxAttempts && (response.status === 502 || response.status === 503 || response.status === 504)) {
@@ -153,17 +160,23 @@ export async function apiFetch(path: string, options: ApiFetchOptions = {}): Pro
 
         return response;
       } catch (err: any) {
-        clearTimeout(timeoutId);
         lastError = err;
 
-        if (err?.name === "AbortError") {
+        if (err?.name === "AbortError" && !externalSignal?.aborted) {
           lastError = new Error(`Request to ${path} timed out after ${timeoutMs / 1000}s`);
+        }
+
+        if (externalSignal?.aborted) {
+          break;
         }
 
         if (attempt < maxAttempts) {
           await new Promise((resolve) => setTimeout(resolve, attempt * 500));
           continue;
         }
+      } finally {
+        clearTimeout(timeoutId);
+        externalSignal?.removeEventListener("abort", onExternalAbort);
       }
     }
 
@@ -171,11 +184,15 @@ export async function apiFetch(path: string, options: ApiFetchOptions = {}): Pro
   };
 
   // Enforce single-dispatch semantics for /upload or when singleFlight is explicitly requested
-  const isUploadPath = path === "/upload" || path === "/api/upload" || path.endsWith("/upload");
+  const normalizedUrl = url.split(/[?#]/)[0].replace(/\/+$/, "");
+  const isUploadPath =
+    normalizedUrl === "/upload" ||
+    normalizedUrl === "/api/upload" ||
+    normalizedUrl.endsWith("/upload");
   const isSingleFlight = singleFlight === true || (singleFlight !== false && isUploadPath && method === "POST");
 
   if (isSingleFlight) {
-    const flightKey = `${method}:${url}`;
+    const flightKey = `${method}:${normalizedUrl}`;
     return singleFlightFetch(flightKey, executeFetch);
   }
 

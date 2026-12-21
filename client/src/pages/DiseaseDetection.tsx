@@ -68,9 +68,32 @@ export default function DiseaseDetection() {
   // Raw GPS coords kept for clustering and map placement
   const rawCoordsRef = useRef<{ lat: number; lng: number } | null>(null);
 
-  // Synchronous execution locks to prevent double-click / concurrent race conditions
-  const isAnalyzingRef = useRef(false);
-  const isSyncingRef = useRef(false);
+  // Synchronous execution lock shared across manual uploads and offline queue sync
+  const isUploadInFlightRef = useRef(false);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const isMountedRef = useRef(true);
+  const pendingSyncRef = useRef(false);
+  const isUploading = isAnalyzing || isSyncing;
+
+  const isAbortError = (err: unknown): boolean =>
+    err instanceof Error && err.name === "AbortError";
+
+  const releaseUploadLock = (controller?: AbortController) => {
+    if (controller && uploadAbortRef.current !== controller) return;
+    uploadAbortRef.current = null;
+    isUploadInFlightRef.current = false;
+  };
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      const controller = uploadAbortRef.current;
+      uploadAbortRef.current = null;
+      isUploadInFlightRef.current = false;
+      controller?.abort();
+    };
+  }, []);
   const [result, setResult] = useState<{
     disease: string;
     confidence: number;
@@ -169,19 +192,32 @@ export default function DiseaseDetection() {
 
   // Attempts to upload all queued items - called automatically when connection returns
   const syncQueuedUploads = async () => {
-    if (isSyncingRef.current) return;
-    isSyncingRef.current = true;
+    if (isUploadInFlightRef.current) {
+      pendingSyncRef.current = true;
+      return;
+    }
+
+    const stored = localStorage.getItem(QUEUE_STORAGE_KEY);
+    const queue: QueuedUpload[] = stored ? JSON.parse(stored) : [];
+    if (queue.length === 0) return;
+
+    const controller = new AbortController();
+    isUploadInFlightRef.current = true;
+    uploadAbortRef.current = controller;
+    pendingSyncRef.current = false;
     setIsSyncing(true);
 
     try {
-      const stored = localStorage.getItem(QUEUE_STORAGE_KEY);
-      const queue: QueuedUpload[] = stored ? JSON.parse(stored) : [];
-      if (queue.length === 0) return;
-
       const stillQueued: QueuedUpload[] = [];
       let successCount = 0;
 
-      for (const item of queue) {
+      for (let i = 0; i < queue.length; i++) {
+        const item = queue[i];
+        if (controller.signal.aborted) {
+          stillQueued.push(...queue.slice(i));
+          break;
+        }
+
         try {
           const file = base64ToFile(item.imageDataUrl, item.filename);
           const formData = new FormData();
@@ -197,40 +233,51 @@ export default function DiseaseDetection() {
           const response = await apiFetch("/upload", {
             method: "POST",
             body: formData,
+            signal: controller.signal,
           });
 
           if (response.status === 422) {
             // Permanent rejection (e.g. not recognized as a dog) — retrying won't ever help,
             // so don't re-queue it. Tell the person clearly instead of silently failing forever.
             const data = await response.json().catch(() => null);
-            toast({
-              title: "One queued upload couldn't be processed",
-              description: data?.message || "This photo wasn't recognized as a dog and won't be retried.",
-              variant: "destructive",
-            });
+            if (isMountedRef.current) {
+              toast({
+                title: "One queued upload couldn't be processed",
+                description: data?.message || "This photo wasn't recognized as a dog and won't be retried.",
+                variant: "destructive",
+              });
+            }
             continue; // don't push to stillQueued — drop it, and don't count it as a success
           }
 
           if (!response.ok) throw new Error("Sync failed for this item");
           successCount++; // Successfully synced - don't add it back to stillQueued
         } catch (err) {
+          if (isAbortError(err) || controller.signal.aborted) {
+            stillQueued.push(...queue.slice(i));
+            break;
+          }
           console.error("Failed to sync queued upload:", err);
           stillQueued.push(item); // genuine network/server failure - keep it queued, try again next time
         }
       }
 
       localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(stillQueued));
-      setQueuedUploads(stillQueued);
+      if (isMountedRef.current) {
+        setQueuedUploads(stillQueued);
 
-      if (successCount > 0) {
-        toast({
-          title: "Synced offline uploads",
-          description: `${successCount} case(s) uploaded successfully.`,
-        });
+        if (successCount > 0) {
+          toast({
+            title: "Synced offline uploads",
+            description: `${successCount} case(s) uploaded successfully.`,
+          });
+        }
       }
     } finally {
-      isSyncingRef.current = false;
-      setIsSyncing(false);
+      releaseUploadLock(controller);
+      if (isMountedRef.current) {
+        setIsSyncing(false);
+      }
     }
   };
 
@@ -241,17 +288,25 @@ export default function DiseaseDetection() {
     }
   }, [isOnline]);
 
-  const handleUpload = async (e?: React.MouseEvent) => {
-    if (e) e.preventDefault();
-    if (!imageFile || isAnalyzingRef.current) return;
+  const handleCancelUpload = () => {
+    uploadAbortRef.current?.abort();
+  };
 
-    isAnalyzingRef.current = true;
+  const handleUpload = async (e?: React.MouseEvent | React.KeyboardEvent | React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!imageFile || isUploadInFlightRef.current) return;
+
+    const controller = new AbortController();
+    isUploadInFlightRef.current = true;
+    uploadAbortRef.current = controller;
     setIsAnalyzing(true);
 
     try {
       // If offline, save to the local queue instead of attempting a network request
       if (!isOnline) {
         const dataUrl = await fileToBase64(imageFile);
+        if (controller.signal.aborted) return;
+
         const newItem: QueuedUpload = {
           id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
           imageDataUrl: dataUrl,
@@ -262,17 +317,21 @@ export default function DiseaseDetection() {
           queuedAt: new Date().toISOString(),
         };
 
-        const updatedQueue = [...queuedUploads, newItem];
-        setQueuedUploads(updatedQueue);
+        const stored = localStorage.getItem(QUEUE_STORAGE_KEY);
+        const existingQueue: QueuedUpload[] = stored ? JSON.parse(stored) : queuedUploads;
+        const updatedQueue = [...existingQueue, newItem];
         localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(updatedQueue));
 
-        toast({
-          title: "Saved offline",
-          description: "This case will upload automatically once you're back online.",
-        });
+        if (isMountedRef.current) {
+          setQueuedUploads(updatedQueue);
+          toast({
+            title: "Saved offline",
+            description: "This case will upload automatically once you're back online.",
+          });
 
-        setImage(null);
-        setImageFile(null);
+          setImage(null);
+          setImageFile(null);
+        }
         return;
       }
 
@@ -289,16 +348,21 @@ export default function DiseaseDetection() {
       const response = await apiFetch("/upload", {
         method: "POST",
         body: formData,
+        signal: controller.signal,
       });
+
+      if (controller.signal.aborted) return;
 
       // Special case: 422 means the backend rejected the image as "not a dog"
       if (response.status === 422) {
         const errorData = await response.json();
-        toast({
-          title: "Image not recognized as a dog",
-          description: errorData.message || "Please upload a clear photo of a dog.",
-          variant: "destructive",
-        });
+        if (isMountedRef.current) {
+          toast({
+            title: "Image not recognized as a dog",
+            description: errorData.message || "Please upload a clear photo of a dog.",
+            variant: "destructive",
+          });
+        }
         return;
       }
 
@@ -307,6 +371,8 @@ export default function DiseaseDetection() {
       }
 
       const data = await response.json();
+      if (controller.signal.aborted || !isMountedRef.current) return;
+
       const info = DISEASE_INFO[data.prediction] ?? {
         severity: "Moderate" as const,
         recommendation: "Consult a veterinarian to confirm this result.",
@@ -331,15 +397,33 @@ export default function DiseaseDetection() {
           : "AI diagnosis complete.",
       });
     } catch (error) {
+      if (isAbortError(error) || controller.signal.aborted) {
+        if (isMountedRef.current) {
+          toast({
+            title: "Upload Cancelled",
+            description: "The analysis was cancelled. You can retry whenever you're ready.",
+          });
+        }
+        return;
+      }
+
       console.error("Prediction failed:", error);
-      toast({
-        title: "Analysis Failed",
-        description: "Could not reach the AI backend. Is your Flask server running?",
-        variant: "destructive",
-      });
+      if (isMountedRef.current) {
+        toast({
+          title: "Analysis Failed",
+          description: "Could not reach the AI backend. Is your Flask server running?",
+          variant: "destructive",
+        });
+      }
     } finally {
-      isAnalyzingRef.current = false;
-      setIsAnalyzing(false);
+      releaseUploadLock(controller);
+      if (isMountedRef.current) {
+        setIsAnalyzing(false);
+        if (pendingSyncRef.current && navigator.onLine && !isUploadInFlightRef.current) {
+          pendingSyncRef.current = false;
+          void syncQueuedUploads();
+        }
+      }
     }
   };
 
@@ -357,6 +441,7 @@ export default function DiseaseDetection() {
   };
 
   const handleFileSelect = (file: File) => {
+    if (isUploadInFlightRef.current) return;
     const error = validateFile(file);
     if (error) {
       toast({
@@ -368,15 +453,36 @@ export default function DiseaseDetection() {
     }
     setImageFile(file);
     const reader = new FileReader();
-    reader.onload = () => setImage(reader.result as string);
+    reader.onload = () => {
+      if (isMountedRef.current && !isUploadInFlightRef.current) {
+        setImage(reader.result as string);
+      }
+    };
     reader.readAsDataURL(file);
+  };
+
+  const onDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    if (isUploadInFlightRef.current) {
+      e.dataTransfer.dropEffect = "none";
+    }
   };
 
   const onDrop = (e: React.DragEvent) => {
     e.preventDefault();
+    if (isUploadInFlightRef.current) return;
     const file = e.dataTransfer.files[0];
     if (file) {
       handleFileSelect(file);
+    }
+  };
+
+  const handleKeyDownSubmit = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (e.repeat || isUploadInFlightRef.current || !image || !imageFile) return;
+      void handleUpload(e);
     }
   };
 
@@ -422,7 +528,7 @@ export default function DiseaseDetection() {
           <button
             type="button"
             onClick={detectLocation}
-            disabled={locationStatus === "detecting" || isAnalyzing}
+            disabled={locationStatus === "detecting" || isUploading}
             className="text-xs font-medium text-primary hover:underline flex items-center gap-1 disabled:opacity-50"
             title="Auto-detect current wording address"
           >
@@ -434,8 +540,9 @@ export default function DiseaseDetection() {
           placeholder={locationStatus === "detecting" ? "Detecting your street address..." : "e.g. 12 Rajiv Gandhi Street, Alapakkam, Chennai"}
           value={location}
           onChange={(e) => setLocation(e.target.value)}
+          onKeyDown={handleKeyDownSubmit}
           className="h-11 rounded-xl"
-          disabled={isAnalyzing}
+          disabled={isUploading}
         />
         <p className="text-xs text-muted-foreground mt-1.5">
           {locationStatus === "detected" && "Street/area address detected automatically — edit or refine if needed."}
@@ -447,8 +554,10 @@ export default function DiseaseDetection() {
       <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
         <Card className="border-2 border-dashed border-muted-foreground/25 hover:border-primary/50 transition-colors">
           <CardContent 
-            className="p-0"
-            onDragOver={(e) => e.preventDefault()}
+            className={`p-0 ${isUploading ? "cursor-not-allowed opacity-80" : ""}`}
+            aria-busy={isUploading}
+            aria-disabled={isUploading}
+            onDragOver={onDragOver}
             onDrop={onDrop}
           >
             <div className="aspect-square relative flex flex-col items-center justify-center p-6 text-center">
@@ -459,21 +568,35 @@ export default function DiseaseDetection() {
                     alt="Preview" 
                     className="absolute inset-0 w-full h-full object-cover rounded-lg"
                   />
-                  <div className="absolute inset-0 bg-black/40 opacity-0 hover:opacity-100 transition-opacity flex items-center justify-center rounded-lg">
-                    <Button 
-                      variant="secondary" 
-                      disabled={isAnalyzing}
-                      onClick={() => { 
-                        if (!isAnalyzing) {
-                          setImage(null); 
-                          setImageFile(null); 
-                          setResult(null);
-                        }
-                      }}
+                  {isUploading ? (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="absolute inset-0 bg-black/55 flex flex-col items-center justify-center gap-3 rounded-lg text-white px-4"
                     >
-                      Change Image
-                    </Button>
-                  </div>
+                      <RefreshCw className="w-8 h-8 animate-spin" />
+                      <p className="text-sm font-semibold">
+                        {isSyncing ? "Syncing offline uploads..." : "Uploading and analyzing image..."}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="absolute inset-0 bg-black/40 opacity-0 hover:opacity-100 transition-opacity flex items-center justify-center rounded-lg">
+                      <Button 
+                        type="button"
+                        variant="secondary" 
+                        disabled={isUploading}
+                        onClick={() => { 
+                          if (!isUploadInFlightRef.current) {
+                            setImage(null); 
+                            setImageFile(null); 
+                            setResult(null);
+                          }
+                        }}
+                      >
+                        Change Image
+                      </Button>
+                    </div>
+                  )}
                 </>
               ) : (
                 <div className="space-y-4">
@@ -487,10 +610,11 @@ export default function DiseaseDetection() {
                   <input 
                     type="file" 
                     accept="image/png,image/jpeg,image/webp"
-                    className="absolute inset-0 opacity-0 cursor-pointer"
-                    disabled={isAnalyzing}
+                    className="absolute inset-0 opacity-0 cursor-pointer disabled:cursor-not-allowed"
+                    disabled={isUploading}
                     onChange={(e) => {
                       const file = e.target.files?.[0];
+                      e.target.value = "";
                       if (file) {
                         handleFileSelect(file);
                       }
@@ -500,22 +624,43 @@ export default function DiseaseDetection() {
               )}
             </div>
           </CardContent>
-          <div className="p-4 bg-muted/30 border-t">
+          <div className="p-4 bg-muted/30 border-t space-y-2">
             <Button 
               type="button"
               className="w-full h-12 text-base font-semibold" 
-              disabled={!image || !imageFile || isAnalyzing}
+              disabled={!image || !imageFile || isUploading}
+              aria-busy={isUploading}
               onClick={handleUpload}
+              onKeyDown={(e) => {
+                if ((e.key === "Enter" || e.key === " ") && (e.repeat || isUploadInFlightRef.current)) {
+                  e.preventDefault();
+                }
+              }}
             >
               {isAnalyzing ? (
                 <>
                   <RefreshCw className="w-4 h-4 mr-2 animate-spin" />
                   Analyzing with AI...
                 </>
+              ) : isSyncing ? (
+                <>
+                  <RefreshCw className="w-4 h-4 mr-2 animate-spin" />
+                  Syncing offline uploads...
+                </>
               ) : (
                 "Analyze Image"
               )}
             </Button>
+            {isAnalyzing && (
+              <Button
+                type="button"
+                variant="outline"
+                className="w-full"
+                onClick={handleCancelUpload}
+              >
+                Cancel Upload
+              </Button>
+            )}
           </div>
         </Card>
 
@@ -614,7 +759,7 @@ export default function DiseaseDetection() {
                     </div>
 
                     <div className="pt-4 flex gap-3">
-                      <Button variant="outline" className="flex-1" onClick={() => setResult(null)}>
+                      <Button type="button" variant="outline" className="flex-1" disabled={isUploading} onClick={() => setResult(null)}>
                         Clear Result
                       </Button>
                       <Button className="flex-1 bg-primary hover:bg-primary/90" onClick={() => navigate("/ngo-locator")}>
