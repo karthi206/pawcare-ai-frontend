@@ -29,7 +29,7 @@ interface Case {
 interface Cluster {
   disease: string;
   case_count: number;
-  case_ids: number[];
+  case_ids?: number[];
   center_lat: number;
   center_lon: number;
   location_name?: string | null;
@@ -93,6 +93,9 @@ export default function CaseMap({ cases, clusters }: CaseMapProps) {
           attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
         />
         {clusters.map((cluster, idx) => {
+          if (typeof cluster.center_lat !== "number" || typeof cluster.center_lon !== "number") {
+            return null;
+          }
           const isConfirmed = cluster.cluster_type === "confirmed_outbreak" || (cluster.vet_confirmed_count ?? 0) > 0;
           return (
             <Circle

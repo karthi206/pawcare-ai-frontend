@@ -54,7 +54,7 @@ const formatStatus = (status: string) => {
 interface Cluster {
   disease: string;
   case_count: number;
-  case_ids: number[];
+  case_ids?: number[];
   center_lat: number;
   center_lon: number;
   location_name?: string | null;
@@ -98,21 +98,13 @@ function LocationCell({ location, lat, lng }: { location: string | null; lat?: n
 }
 
 function ClusterLocationText({ cluster }: { cluster: Cluster }) {
-  const [address, setAddress] = useState<string | null>(cluster.location_name || null);
-
-  useEffect(() => {
-    if (cluster.location_name) {
-      setAddress(cluster.location_name);
-      return;
-    }
-    if (cluster.center_lat && cluster.center_lon) {
-      reverseGeocode(cluster.center_lat, cluster.center_lon).then((addr) => {
-        if (addr) setAddress(addr);
-      });
-    }
-  }, [cluster]);
-
-  return <span>{address || `${cluster.center_lat.toFixed(3)}, ${cluster.center_lon.toFixed(3)}`}</span>;
+  if (cluster.location_name) {
+    return <span>{cluster.location_name}</span>;
+  }
+  if (typeof cluster.center_lat === "number" && typeof cluster.center_lon === "number") {
+    return <span>{cluster.center_lat.toFixed(2)}, {cluster.center_lon.toFixed(2)}</span>;
+  }
+  return <span>approximate area</span>;
 }
 
 export default function CaseTracker() {
