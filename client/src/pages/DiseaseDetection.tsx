@@ -7,7 +7,7 @@ import { Upload, AlertCircle, CheckCircle2, Info, MapPin, WifiOff, RefreshCw, Cl
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
 import { motion, AnimatePresence } from "framer-motion";
-import { apiFetch } from "@/lib/api-client";
+import { apiFetch, UploadInFlightError } from "@/lib/api-client";
 import { useAuth } from "@/hooks/use-auth";
 import { reverseGeocode } from "@/lib/geocoding";
 
@@ -190,6 +190,16 @@ export default function DiseaseDetection() {
     return new File([bytes], filename, { type: mime });
   };
 
+  const removeQueuedItemById = (id: string) => {
+    const stored = localStorage.getItem(QUEUE_STORAGE_KEY);
+    const latestQueue: QueuedUpload[] = stored ? JSON.parse(stored) : [];
+    const nextQueue = latestQueue.filter((entry) => entry.id !== id);
+    localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(nextQueue));
+    if (isMountedRef.current) {
+      setQueuedUploads(nextQueue);
+    }
+  };
+
   // Attempts to upload all queued items - called automatically when connection returns
   const syncQueuedUploads = async () => {
     if (isUploadInFlightRef.current) {
@@ -208,13 +218,11 @@ export default function DiseaseDetection() {
     setIsSyncing(true);
 
     try {
-      const stillQueued: QueuedUpload[] = [];
       let successCount = 0;
 
       for (let i = 0; i < queue.length; i++) {
         const item = queue[i];
         if (controller.signal.aborted) {
-          stillQueued.push(...queue.slice(i));
           break;
         }
 
@@ -238,8 +246,9 @@ export default function DiseaseDetection() {
 
           if (response.status === 422) {
             // Permanent rejection (e.g. not recognized as a dog) — retrying won't ever help,
-            // so don't re-queue it. Tell the person clearly instead of silently failing forever.
+            // so remove only this rejected item from the queue.
             const data = await response.json().catch(() => null);
+            removeQueuedItemById(item.id);
             if (isMountedRef.current) {
               toast({
                 title: "One queued upload couldn't be processed",
@@ -247,31 +256,32 @@ export default function DiseaseDetection() {
                 variant: "destructive",
               });
             }
-            continue; // don't push to stillQueued — drop it, and don't count it as a success
+            continue;
           }
 
           if (!response.ok) throw new Error("Sync failed for this item");
-          successCount++; // Successfully synced - don't add it back to stillQueued
+          // Remove this queued item only after its own upload succeeded.
+          removeQueuedItemById(item.id);
+          successCount++;
         } catch (err) {
+          if (err instanceof UploadInFlightError) {
+            // Another upload owns the wire lock; keep this and remaining items queued for retry.
+            pendingSyncRef.current = true;
+            break;
+          }
           if (isAbortError(err) || controller.signal.aborted) {
-            stillQueued.push(...queue.slice(i));
             break;
           }
           console.error("Failed to sync queued upload:", err);
-          stillQueued.push(item); // genuine network/server failure - keep it queued, try again next time
+          // Genuine network/server failure - leave this item in localStorage to retry next time.
         }
       }
 
-      localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(stillQueued));
-      if (isMountedRef.current) {
-        setQueuedUploads(stillQueued);
-
-        if (successCount > 0) {
-          toast({
-            title: "Synced offline uploads",
-            description: `${successCount} case(s) uploaded successfully.`,
-          });
-        }
+      if (isMountedRef.current && successCount > 0) {
+        toast({
+          title: "Synced offline uploads",
+          description: `${successCount} case(s) uploaded successfully.`,
+        });
       }
     } finally {
       releaseUploadLock(controller);
@@ -397,6 +407,16 @@ export default function DiseaseDetection() {
           : "AI diagnosis complete.",
       });
     } catch (error) {
+      if (error instanceof UploadInFlightError) {
+        if (isMountedRef.current) {
+          toast({
+            title: "Upload Already in Progress",
+            description: "Please wait for the current upload to finish, then try again.",
+          });
+        }
+        return;
+      }
+
       if (isAbortError(error) || controller.signal.aborted) {
         if (isMountedRef.current) {
           toast({

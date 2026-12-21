@@ -41,13 +41,40 @@ export interface ApiFetchOptions extends RequestInit {
   singleFlight?: boolean;
 }
 
-// In-flight registry for single-dispatch requests to prevent duplicate concurrent network calls
+export class UploadInFlightError extends Error {
+  readonly code = "UPLOAD_IN_FLIGHT";
+
+  constructor(message = "Another upload is already in progress. Please wait and retry.") {
+    super(message);
+    this.name = "UploadInFlightError";
+  }
+}
+
+// In-flight registry for read-only single-flight GET requests
 type Resolver = {
   resolve: (res: Response) => void;
   reject: (err: unknown) => void;
 };
 
 const inFlightMap = new Map<string, Resolver[]>();
+// Synchronous guard for mutating / upload single-flight requests (rejects concurrent callers instead of merging responses)
+const activeMutationKeys = new Set<string>();
+
+async function rejectConcurrentFetch(
+  key: string,
+  fetcher: () => Promise<Response>
+): Promise<Response> {
+  if (activeMutationKeys.has(key)) {
+    throw new UploadInFlightError();
+  }
+
+  activeMutationKeys.add(key);
+  try {
+    return await fetcher();
+  } finally {
+    activeMutationKeys.delete(key);
+  }
+}
 
 async function singleFlightFetch(
   key: string,
@@ -106,7 +133,8 @@ export async function safeParseJson<T = any>(res: Response): Promise<T | null> {
  *   X-CSRF-TOKEN header and injects csrf_token into FormData if applicable.
  * - Includes configurable timeout (default 25s) with AbortController.
  * - Supports automatic transient retry on network drops and 502/503/504 errors for GET.
- * - Supports single-flight deduplication on POST /upload and when singleFlight: true.
+ * - Rejects concurrent POST /upload requests with UploadInFlightError (never merges different payloads' responses).
+ * - Supports response-sharing single-flight only for explicit singleFlight: true GET requests.
  */
 export async function apiFetch(path: string, options: ApiFetchOptions = {}): Promise<Response> {
   const { timeoutMs = 25000, retries = 1, singleFlight, ...fetchOptions } = options;
@@ -183,17 +211,23 @@ export async function apiFetch(path: string, options: ApiFetchOptions = {}): Pro
     throw lastError || new Error(`Network request failed for ${path}`);
   };
 
-  // Enforce single-dispatch semantics for /upload or when singleFlight is explicitly requested
+  // Enforce single-flight semantics for POST /upload or when singleFlight is explicitly requested.
+  // Never merge responses for mutating requests (e.g. two different photos hitting /upload concurrently).
   const normalizedUrl = url.split(/[?#]/)[0].replace(/\/+$/, "");
   const isUploadPath =
     normalizedUrl === "/upload" ||
     normalizedUrl === "/api/upload" ||
     normalizedUrl.endsWith("/upload");
-  const isSingleFlight = singleFlight === true || (singleFlight !== false && isUploadPath && method === "POST");
+  const isUploadPost = isUploadPath && method === "POST";
+  const isSingleFlight = singleFlight === true || (singleFlight !== false && isUploadPost);
 
   if (isSingleFlight) {
-    const flightKey = `${method}:${normalizedUrl}`;
-    return singleFlightFetch(flightKey, executeFetch);
+    if (method === "GET") {
+      const flightKey = `${method}:${normalizedUrl}`;
+      return singleFlightFetch(flightKey, executeFetch);
+    }
+    const flightKey = isUploadPost ? "POST:/upload" : `${method}:${normalizedUrl}`;
+    return rejectConcurrentFetch(flightKey, executeFetch);
   }
 
   return executeFetch();
