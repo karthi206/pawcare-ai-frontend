@@ -216,4 +216,41 @@ describe("DiseaseDetection uploads and offline queue", () => {
       })
     );
   });
+
+  it("syncs saved queued uploads on mount when already online without sending any item twice", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    setOnlineStatus(true);
+    localStorage.setItem(
+      QUEUE_STORAGE_KEY,
+      JSON.stringify([makeQueuedItem("mount-1"), makeQueuedItem("mount-2")])
+    );
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("server error", { status: 500 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ prediction: "Healthy", confidence: 0.92 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<DiseaseDetection />);
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(readQueue().map((item) => item.id)).toEqual(["mount-1"]);
+    });
+
+    // Wait a tick to ensure queue shrinkage (2 -> 1) does not trigger a duplicate sync pass
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(readQueue().map((item) => item.id)).toEqual(["mount-1"]);
+    expect(screen.getByText("1 case(s) waiting to sync.")).toBeInTheDocument();
+    expect(errorSpy).toHaveBeenCalled();
+  });
 });

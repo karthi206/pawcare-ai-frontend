@@ -148,7 +148,11 @@ export default function DiseaseDetection() {
   useEffect(() => {
     const stored = localStorage.getItem(QUEUE_STORAGE_KEY);
     if (stored) {
-      setQueuedUploads(JSON.parse(stored));
+      const parsed: QueuedUpload[] = JSON.parse(stored);
+      setQueuedUploads(parsed);
+      if (navigator.onLine && parsed.length > 0) {
+        void syncQueuedUploads();
+      }
     }
   }, []);
 
