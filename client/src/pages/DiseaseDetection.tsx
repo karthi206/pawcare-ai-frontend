@@ -49,12 +49,33 @@ interface QueuedUpload {
   latitude?: number;
   longitude?: number;
   queuedAt: string;
+  ownerKey?: string;
 }
 
 const QUEUE_STORAGE_KEY = "pawcare_offline_queue";
 
+function getOwnerKey(user: { id: number } | null): string {
+  return user ? `user:${user.id}` : "guest";
+}
+
+function hasOwnerKey(entry: QueuedUpload): entry is QueuedUpload & { ownerKey: string } {
+  return typeof entry.ownerKey === "string" && entry.ownerKey.length > 0;
+}
+
+function readStoredQueue(): QueuedUpload[] {
+  try {
+    const stored = localStorage.getItem(QUEUE_STORAGE_KEY);
+    if (!stored) return [];
+    const parsed = JSON.parse(stored);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 export default function DiseaseDetection() {
-  const { user } = useAuth();
+  const { user, isLoading: isAuthLoading } = useAuth();
+  const activeOwnerKey = isAuthLoading ? null : getOwnerKey(user);
   const [, navigate] = useLocation(); // wouter's navigation function (ignoring path, we already use "location" for GPS)
   const [image, setImage] = useState<string | null>(null);
   const [imageFile, setImageFile] = useState<File | null>(null);
@@ -63,6 +84,7 @@ export default function DiseaseDetection() {
   const [locationStatus, setLocationStatus] = useState<"idle" | "detecting" | "detected" | "denied">("idle");
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [queuedUploads, setQueuedUploads] = useState<QueuedUpload[]>([]);
+  const [unownedUploads, setUnownedUploads] = useState<QueuedUpload[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
 
   // Raw GPS coords kept for clustering and map placement
@@ -71,9 +93,15 @@ export default function DiseaseDetection() {
   // Synchronous execution lock shared across manual uploads and offline queue sync
   const isUploadInFlightRef = useRef(false);
   const uploadAbortRef = useRef<AbortController | null>(null);
+  const syncOwnerRef = useRef<string | null>(null);
+  const currentOwnerKeyRef = useRef<string | null>(activeOwnerKey);
+  const isAuthLoadingRef = useRef(isAuthLoading);
   const isMountedRef = useRef(true);
-  const pendingSyncRef = useRef(false);
+  const pendingSyncRef = useRef<string | null>(null);
   const isUploading = isAnalyzing || isSyncing;
+
+  currentOwnerKeyRef.current = activeOwnerKey;
+  isAuthLoadingRef.current = isAuthLoading;
 
   const isAbortError = (err: unknown): boolean =>
     err instanceof Error && err.name === "AbortError";
@@ -81,6 +109,7 @@ export default function DiseaseDetection() {
   const releaseUploadLock = (controller?: AbortController) => {
     if (controller && uploadAbortRef.current !== controller) return;
     uploadAbortRef.current = null;
+    syncOwnerRef.current = null;
     isUploadInFlightRef.current = false;
   };
 
@@ -144,16 +173,12 @@ export default function DiseaseDetection() {
     detectLocation();
   }, [detectLocation]);
 
-  // Load any previously queued (unsynced) uploads from localStorage on page load
-  useEffect(() => {
-    const stored = localStorage.getItem(QUEUE_STORAGE_KEY);
-    if (stored) {
-      const parsed: QueuedUpload[] = JSON.parse(stored);
-      setQueuedUploads(parsed);
-      if (navigator.onLine && parsed.length > 0) {
-        void syncQueuedUploads();
-      }
-    }
+  const refreshQueueViews = useCallback((ownerKey: string | null) => {
+    const allItems = readStoredQueue();
+    if (!isMountedRef.current) return allItems;
+    setQueuedUploads(ownerKey ? allItems.filter((entry) => entry.ownerKey === ownerKey) : []);
+    setUnownedUploads(allItems.filter((entry) => !hasOwnerKey(entry)));
+    return allItems;
   }, []);
 
   // Listen for the browser going online/offline
@@ -195,30 +220,33 @@ export default function DiseaseDetection() {
   };
 
   const removeQueuedItemById = (id: string) => {
-    const stored = localStorage.getItem(QUEUE_STORAGE_KEY);
-    const latestQueue: QueuedUpload[] = stored ? JSON.parse(stored) : [];
+    const latestQueue = readStoredQueue();
     const nextQueue = latestQueue.filter((entry) => entry.id !== id);
     localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(nextQueue));
-    if (isMountedRef.current) {
-      setQueuedUploads(nextQueue);
-    }
+    refreshQueueViews(currentOwnerKeyRef.current);
   };
 
-  // Attempts to upload all queued items - called automatically when connection returns
-  const syncQueuedUploads = async () => {
-    if (isUploadInFlightRef.current) {
-      pendingSyncRef.current = true;
+  // Attempts to upload queued items owned strictly by expectedOwnerKey
+  const syncQueuedUploads = async (expectedOwnerKey: string | null = currentOwnerKeyRef.current) => {
+    if (!expectedOwnerKey || isAuthLoadingRef.current || currentOwnerKeyRef.current !== expectedOwnerKey) {
       return;
     }
 
-    const stored = localStorage.getItem(QUEUE_STORAGE_KEY);
-    const queue: QueuedUpload[] = stored ? JSON.parse(stored) : [];
+    if (isUploadInFlightRef.current) {
+      if (syncOwnerRef.current !== expectedOwnerKey) {
+        pendingSyncRef.current = expectedOwnerKey;
+      }
+      return;
+    }
+
+    const queue = readStoredQueue().filter((entry) => entry.ownerKey === expectedOwnerKey);
     if (queue.length === 0) return;
 
     const controller = new AbortController();
     isUploadInFlightRef.current = true;
     uploadAbortRef.current = controller;
-    pendingSyncRef.current = false;
+    syncOwnerRef.current = expectedOwnerKey;
+    pendingSyncRef.current = null;
     setIsSyncing(true);
 
     try {
@@ -226,7 +254,12 @@ export default function DiseaseDetection() {
 
       for (let i = 0; i < queue.length; i++) {
         const item = queue[i];
-        if (controller.signal.aborted) {
+        if (
+          controller.signal.aborted ||
+          isAuthLoadingRef.current ||
+          currentOwnerKeyRef.current !== expectedOwnerKey ||
+          item.ownerKey !== expectedOwnerKey
+        ) {
           break;
         }
 
@@ -270,7 +303,7 @@ export default function DiseaseDetection() {
         } catch (err) {
           if (err instanceof UploadInFlightError) {
             // Another upload owns the wire lock; keep this and remaining items queued for retry.
-            pendingSyncRef.current = true;
+            pendingSyncRef.current = expectedOwnerKey;
             break;
           }
           if (isAbortError(err) || controller.signal.aborted) {
@@ -291,16 +324,63 @@ export default function DiseaseDetection() {
       releaseUploadLock(controller);
       if (isMountedRef.current) {
         setIsSyncing(false);
+        const queuedOwner = pendingSyncRef.current;
+        if (
+          queuedOwner &&
+          queuedOwner === currentOwnerKeyRef.current &&
+          navigator.onLine &&
+          !isUploadInFlightRef.current &&
+          !isAuthLoadingRef.current
+        ) {
+          pendingSyncRef.current = null;
+          void syncQueuedUploads(queuedOwner);
+        }
       }
     }
   };
 
-  // Automatically try syncing whenever we come back online
+  // Refresh queue view on auth resolution / account switch / online change,
+  // abort any sync belonging to a previous owner, and sync once for the active owner when online.
   useEffect(() => {
-    if (isOnline && queuedUploads.length > 0) {
-      syncQueuedUploads();
+    if (syncOwnerRef.current !== null && syncOwnerRef.current !== activeOwnerKey) {
+      pendingSyncRef.current = null;
+      uploadAbortRef.current?.abort();
     }
-  }, [isOnline]);
+
+    const allItems = refreshQueueViews(activeOwnerKey);
+    if (isAuthLoading || !activeOwnerKey) {
+      pendingSyncRef.current = null;
+      return;
+    }
+
+    if (isOnline && navigator.onLine && allItems.some((entry) => entry.ownerKey === activeOwnerKey)) {
+      void syncQueuedUploads(activeOwnerKey);
+    }
+  }, [isAuthLoading, activeOwnerKey, isOnline, refreshQueueViews]);
+
+  const adoptAndUploadUnowned = () => {
+    if (isAuthLoading || !activeOwnerKey || isUploadInFlightRef.current || !isOnline || !navigator.onLine) {
+      return;
+    }
+    const latestQueue = readStoredQueue();
+    const hasUnowned = latestQueue.some((entry) => !hasOwnerKey(entry));
+    if (!hasUnowned) return;
+
+    const updatedQueue = latestQueue.map((entry) =>
+      hasOwnerKey(entry) ? entry : { ...entry, ownerKey: activeOwnerKey }
+    );
+    localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(updatedQueue));
+    refreshQueueViews(activeOwnerKey);
+    void syncQueuedUploads(activeOwnerKey);
+  };
+
+  const discardUnownedUploads = () => {
+    if (isAuthLoading || isUploadInFlightRef.current) return;
+    const latestQueue = readStoredQueue();
+    const nextQueue = latestQueue.filter((entry) => hasOwnerKey(entry));
+    localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(nextQueue));
+    refreshQueueViews(activeOwnerKey);
+  };
 
   const handleCancelUpload = () => {
     uploadAbortRef.current?.abort();
@@ -318,6 +398,18 @@ export default function DiseaseDetection() {
     try {
       // If offline, save to the local queue instead of attempting a network request
       if (!isOnline) {
+        const savingOwnerKey = currentOwnerKeyRef.current;
+        if (!savingOwnerKey || isAuthLoadingRef.current) {
+          if (isMountedRef.current) {
+            toast({
+              title: "Checking sign-in status",
+              description: "Please try saving offline again in a moment.",
+              variant: "destructive",
+            });
+          }
+          return;
+        }
+
         const dataUrl = await fileToBase64(imageFile);
         if (controller.signal.aborted) return;
 
@@ -329,15 +421,15 @@ export default function DiseaseDetection() {
           latitude: rawCoordsRef.current?.lat,
           longitude: rawCoordsRef.current?.lng,
           queuedAt: new Date().toISOString(),
+          ownerKey: savingOwnerKey,
         };
 
-        const stored = localStorage.getItem(QUEUE_STORAGE_KEY);
-        const existingQueue: QueuedUpload[] = stored ? JSON.parse(stored) : queuedUploads;
+        const existingQueue = readStoredQueue();
         const updatedQueue = [...existingQueue, newItem];
         localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(updatedQueue));
 
         if (isMountedRef.current) {
-          setQueuedUploads(updatedQueue);
+          refreshQueueViews(currentOwnerKeyRef.current);
           toast({
             title: "Saved offline",
             description: "This case will upload automatically once you're back online.",
@@ -443,9 +535,16 @@ export default function DiseaseDetection() {
       releaseUploadLock(controller);
       if (isMountedRef.current) {
         setIsAnalyzing(false);
-        if (pendingSyncRef.current && navigator.onLine && !isUploadInFlightRef.current) {
-          pendingSyncRef.current = false;
-          void syncQueuedUploads();
+        const queuedOwner = pendingSyncRef.current;
+        if (
+          queuedOwner &&
+          queuedOwner === currentOwnerKeyRef.current &&
+          navigator.onLine &&
+          !isUploadInFlightRef.current &&
+          !isAuthLoadingRef.current
+        ) {
+          pendingSyncRef.current = null;
+          void syncQueuedUploads(queuedOwner);
         }
       }
     }
@@ -540,6 +639,36 @@ export default function DiseaseDetection() {
               ? "Syncing offline uploads..."
               : `${queuedUploads.length} case(s) waiting to sync.`}
           </p>
+        </div>
+      )}
+
+      {unownedUploads.length > 0 && (
+        <div className="mb-6 max-w-md mx-auto p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-3">
+          <div className="flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <p className="text-sm text-amber-900 font-medium">
+              {unownedUploads.length} previously saved case(s) have no account owner and will not upload automatically.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              size="sm"
+              disabled={isUploading || isAuthLoading || !isOnline}
+              onClick={adoptAndUploadUnowned}
+            >
+              {user ? `Upload as ${user.username}` : "Upload as guest"}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={isUploading || isAuthLoading}
+              onClick={discardUnownedUploads}
+            >
+              Discard
+            </Button>
+          </div>
         </div>
       )}
 
